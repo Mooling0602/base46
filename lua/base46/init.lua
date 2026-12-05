@@ -243,6 +243,70 @@ M.get_builtin_theme = function(theme)
   end
 end
 
+---Turns a highlight table into Lua source that applies it.
+---@param tb table
+---@return string
+M.tb_2str = function(tb)
+  local str = ""
+  for hlgroup, opts in pairs(tb) do
+    str = str .. string.format("vim.api.nvim_set_hl(0,'%s',%s) ", hlgroup, vim.inspect(opts):gsub("\n", ""))
+  end
+  return str
+end
+
+---@param filename string
+---@param str string
+M.str_to_cache = function(filename, str)
+  local cache_path = vim.g.base46_cache
+  if not cache_path then
+    return
+  end
+  local file = io.open(cache_path .. filename, "wb")
+  if file then
+    file:write(str)
+    file:close()
+  end
+end
+
+---Writes the palette into `vim.g.base46_cache` for the rest of the stack.
+---
+---M.load applies the same highlights in memory, but everything else keeps
+---loading them the NvChad way: `nvchad.plugins` and `nvchad/ui` call `dofile`,
+---and so does the starter's own init.lua, so the files have to exist. They are
+---written as plain Lua source instead of upstream's `string.dump` chunks, since
+---`dofile` accepts either and plain source can be inspected when an integration
+---misbehaves.
+M.compile = function()
+  local cache_path = vim.g.base46_cache
+  local theme = M.theme_tables[M.current_theme]
+  if not cache_path or not theme then
+    return
+  end
+
+  vim.fn.mkdir(cache_path, "p")
+
+  local term_str = ""
+  for i = 0, 15 do
+    term_str = term_str .. "vim.g.terminal_color_" .. i .. "='" .. (theme.base_16[term[i + 1]] or "") .. "' "
+  end
+  M.str_to_cache("term", term_str)
+
+  local colors_str = "return {"
+  for name, hex in pairs(theme.base_30 or {}) do
+    colors_str = colors_str .. name .. "='" .. hex .. "',"
+  end
+  M.str_to_cache("colors", colors_str .. "}")
+
+  for name, enabled in pairs(M.opts.integrations) do
+    if enabled then
+      local ok, highlights = pcall(M.get_integration, name)
+      if ok and highlights then
+        M.str_to_cache(name, M.tb_2str(highlights))
+      end
+    end
+  end
+end
+
 ---@param t table
 ---@param f fun(_): any
 local function tbl_deep_map_inplace(t, f)
@@ -374,8 +438,13 @@ M.load_all_highlights = function()
   if ok and nvconfig.base46 then
     M.setup(nvconfig.base46)
   end
-  if M.current_theme then
-    M.load(M.current_theme)
+  -- On a cold start nothing has called M.load yet: the starter applies its theme
+  -- after lazy.setup returns, while the first dofile of the cache happens right
+  -- after that. Fall back to the configured theme so the cache exists by then.
+  local theme = M.current_theme or M.opts.theme
+  if theme and M.get_builtin_theme(theme) then
+    M.load(theme)
+    M.compile()
   end
   vim.api.nvim_exec_autocmds("User", { pattern = "NvThemeReload" })
 end
